@@ -1,3 +1,5 @@
+// transactions.js - Logika Transaksi & Update Saldo
+
 function selectCategory(cat, el) {
     activeCategory = cat;
     document.querySelectorAll('#categoryGrid .category-btn').forEach(b => b.classList.remove('active'));
@@ -7,20 +9,18 @@ function selectCategory(cat, el) {
 
 async function saveTransaction() {
     if (userRole === 'owner' || !currentKasir) {
-        alert("Owner tidak bisa transaksi");
+        alert("Gunakan Akun KASIR untuk bertransaksi");
         return;
     }
 
     let nom = toNumber(document.getElementById('inputNominal').value);
     let adm = toNumber(document.getElementById('inputAdmin').value);
     let ket = document.getElementById('inputNote').value;
-    if (!nom) {
-        alert("Masukkan nominal!");
-        return;
-    }
+    
+    if (!nom) return alert("Masukkan nominal!");
 
-    let now = new Date();
-    let data = {
+    const now = new Date();
+    const data = {
         id: generateUniqueId(),
         waktu: now.toISOString(),
         tgl: getToday(),
@@ -32,7 +32,7 @@ async function saveTransaction() {
         kasir: currentKasir
     };
 
-    // UPDATE SALDO LOKAL DULU
+    // 1. UPDATE SALDO LOKAL (INSTAN FEEDBACK)
     if (activeCategory === 'TARIK TUNAI') {
         currentData.cash -= nom;
         currentData.tarik += nom;
@@ -45,20 +45,19 @@ async function saveTransaction() {
     currentData.admin += adm;
     currentData.tr.unshift(data);
 
-    // SIMPAN KE LOCAL STORAGE
+    // 2. SIMPAN LOKAL & UPDATE UI
     localStorage.setItem('alfaza_db', JSON.stringify(db));
     updateUI();
+    refreshHistory();
 
-    // KOSONGKAN FORM
+    // 3. RESET FORM
     document.getElementById('inputNominal').value = '';
     document.getElementById('inputAdmin').value = '';
     document.getElementById('inputNote').value = '';
-    showToast('✅ Transaksi tersimpan (lokal)', false);
+    showToast('💾 Tersimpan lokal', false);
 
-    // KIRIM KE SERVER (ANTRIAN)
+    // 4. KIRIM KE SERVER (ASYNC)
     queueSync('saveTransaction', data);
-
-    refreshHistory();
 }
 
 function openSaldoModal() {
@@ -83,7 +82,7 @@ async function saveSaldo() {
         jam: getCurrentTime(),
         jenis: jenis,
         nom: nom,
-        ket: '',
+        ket: 'Tambah Saldo',
         kasir: currentKasir
     };
 
@@ -94,8 +93,7 @@ async function saveSaldo() {
     localStorage.setItem('alfaza_db', JSON.stringify(db));
     updateUI();
     closeModal('modalSaldo');
-    showToast('✅ Saldo ditambahkan', false);
-
+    
     queueSync('saveSaldoAdjust', data);
     refreshHistory();
 }
@@ -120,13 +118,13 @@ async function saveSaldoReal() {
     localStorage.setItem('alfaza_db', JSON.stringify(db));
     updateUI();
     closeModal('modalSaldoReal');
-    showToast('✅ Saldo Real tersimpan', false);
-
+    
     queueSync('saveSaldoAdjust', data);
     refreshHistory();
 }
 
 function openEditModal(id) {
+    if (userRole !== 'owner') return;
     let tr = currentData.tr.find(t => t.id === id);
     if (!tr) return;
     editId = id;
@@ -144,28 +142,15 @@ function saveEdit() {
     let newAdm = toNumber(document.getElementById('editAdminFee').value);
     let newKet = document.getElementById('editNote').value;
 
-    // BATALKAN PERUBAHAN SALDO LAMA
-    if (tr.kat === 'TARIK TUNAI') {
-        currentData.cash += tr.nom;
-        currentData.tarik -= tr.nom;
-    } else if (tr.kat === 'AKSESORIS') {
-        currentData.aks -= tr.nom;
-    } else {
-        currentData.bank += tr.nom;
-        currentData.cash -= tr.nom;
-    }
+    // Hitung ulang saldo di lokal (Undo lama, apply baru)
+    if (tr.kat === 'TARIK TUNAI') { currentData.cash += tr.nom; currentData.tarik -= tr.nom; }
+    else if (tr.kat === 'AKSESORIS') { currentData.aks -= tr.nom; }
+    else { currentData.bank += tr.nom; currentData.cash -= tr.nom; }
     currentData.admin -= tr.adm;
 
-    // TERAPKAN PERUBAHAN SALDO BARU
-    if (tr.kat === 'TARIK TUNAI') {
-        currentData.cash -= newNom;
-        currentData.tarik += newNom;
-    } else if (tr.kat === 'AKSESORIS') {
-        currentData.aks += newNom;
-    } else {
-        currentData.bank -= newNom;
-        currentData.cash += newNom;
-    }
+    if (tr.kat === 'TARIK TUNAI') { currentData.cash -= newNom; currentData.tarik += newNom; }
+    else if (tr.kat === 'AKSESORIS') { currentData.aks += newNom; }
+    else { currentData.bank -= newNom; currentData.cash += newNom; }
     currentData.admin += newAdm;
 
     tr.nom = newNom;
@@ -176,36 +161,23 @@ function saveEdit() {
     updateUI();
     refreshHistory();
     closeModal('modalEdit');
-    showToast('✅ Transaksi diupdate');
-
     queueSync('updateTransaction', tr);
 }
 
 function deleteTransaction(id) {
-    if (!confirm('Hapus transaksi ini?')) return;
-
+    if (userRole !== 'owner' || !confirm('Hapus transaksi?')) return;
     let tr = currentData.tr.find(t => t.id === id);
     if (!tr) return;
 
-    // BATALKAN PERUBAHAN SALDO
-    if (tr.kat === 'TARIK TUNAI') {
-        currentData.cash += tr.nom;
-        currentData.tarik -= tr.nom;
-    } else if (tr.kat === 'AKSESORIS') {
-        currentData.aks -= tr.nom;
-    } else {
-        currentData.bank += tr.nom;
-        currentData.cash -= tr.nom;
-    }
+    if (tr.kat === 'TARIK TUNAI') { currentData.cash += tr.nom; currentData.tarik -= tr.nom; }
+    else if (tr.kat === 'AKSESORIS') { currentData.aks -= tr.nom; }
+    else { currentData.bank += tr.nom; currentData.cash -= tr.nom; }
     currentData.admin -= tr.adm;
 
     currentData.tr = currentData.tr.filter(t => t.id !== id);
-
     localStorage.setItem('alfaza_db', JSON.stringify(db));
     updateUI();
     refreshHistory();
-    showToast('✅ Transaksi dihapus');
-
     queueSync('deleteTransaction', { id: tr.id, kat: tr.kat, nom: tr.nom, adm: tr.adm });
 }
 

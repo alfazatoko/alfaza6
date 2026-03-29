@@ -1,4 +1,5 @@
-// GANTI DENGAN URL APPS SCRIPT ANDA!
+// data.js - Versi Sinkronisasi Real-Time (HP1, HP2, HP3 Sync)
+
 const APP_URL = 'https://script.google.com/macros/s/AKfycbyh6pQznYSWmz1f4snVmwYmAJyVPglybMDZDpUcDdPQ1WVnOU4FwLDWiTfPz2_rOC_m/exec';
 
 const PINS = { "KASIR 01": "1212", "KASIR 02": "2323", "KASIR 03": "3434", "OWNER": "9999" };
@@ -33,11 +34,8 @@ function getDeviceId() {
 
 function generateUniqueId() {
     const timestamp = Date.now();
-    const kasirCode = currentKasir ?
-        (currentKasir === 'KASIR 01' ? '01' :
-            currentKasir === 'KASIR 02' ? '02' :
-                currentKasir === 'KASIR 03' ? '03' : '99') : '00';
-    const random = Math.random().toString(36).substr(2, 6).toUpperCase();
+    const kasirCode = currentKasir ? currentKasir.replace("KASIR ", "") : '00';
+    const random = Math.random().toString(36).substr(2, 4).toUpperCase();
     return `${timestamp}-${kasirCode}-${random}`;
 }
 
@@ -51,7 +49,8 @@ function queueSync(type, data) {
         retry: 0
     });
     updateSyncStatus();
-    if (!isSyncing) setTimeout(processSyncQueue, 2000);
+    // Kirim segera jika online
+    if (navigator.onLine && !isSyncing) processSyncQueue();
 }
 
 async function processSyncQueue() {
@@ -60,7 +59,7 @@ async function processSyncQueue() {
     updateSyncStatus();
 
     const itemsToSync = [...syncQueue];
-    syncQueue = [];
+    syncQueue = []; // Kosongkan antrean sementara diproses
 
     for (const item of itemsToSync) {
         try {
@@ -83,65 +82,64 @@ async function processSyncQueue() {
 
     isSyncing = false;
     updateSyncStatus();
-    if (syncQueue.length > 0) setTimeout(processSyncQueue, 10000);
+    
+    // Setelah kirim data, langsung tarik data terbaru untuk sinkronisasi saldo
+    if (navigator.onLine) syncFromServer(currentKasir, true);
 }
 
-// ========== GET DARI SERVER (HANYA UNTUK AMBIL DATA BARU) ==========
+// ========== GET DARI SERVER (PULL DATA) ==========
 async function syncFromServer(kasirName, force = false) {
-    if (!kasirName) return false;
+    if (!kasirName || !navigator.onLine) return false;
+    
     const now = Date.now();
-    if (!force && (now - lastSyncTime) < 30000) return false;
+    // Jika tidak force, beri jeda minimal 5 detik antar request
+    if (!force && (now - lastSyncTime) < 5000) return false;
     if (isSyncing) return false;
 
     isSyncing = true;
+    updateSyncStatus();
+
     try {
         const response = await fetch(`${APP_URL}?action=getData&kasir=${kasirName}&_=${now}&device=${getDeviceId()}`);
         const result = await response.json();
 
         if (result.success && result.data) {
             let hasChanges = false;
-            let newTransactions = 0;
 
-            // 1. AMBIL TRANSAKSI BARU DARI SERVER (yang belum ada di lokal)
-            if (result.data.transactions && result.data.transactions.length > 0) {
-                const existingIds = new Set(currentData.tr.map(t => t.id));
-                const newFromServer = result.data.transactions.filter(t => !existingIds.has(t.id));
-
-                if (newFromServer.length > 0) {
-                    // Tambahkan transaksi baru ke lokal (tanpa mengubah saldo lokal)
-                    currentData.tr = [...newFromServer, ...currentData.tr];
-                    newTransactions = newFromServer.length;
-                    hasChanges = true;
-                    showToast(`📥 ${newTransactions} transaksi baru dari server`, false);
-                }
-            }
-
-            // 2. AMBIL RIWAYAT SALDO BARU DARI SERVER
-            if (result.data.saldoHistory && result.data.saldoHistory.length > 0) {
-                const existingIds = new Set(currentData.ts.map(s => s.id));
-                const newSaldo = result.data.saldoHistory.filter(s => !existingIds.has(s.id));
-                if (newSaldo.length > 0) {
-                    currentData.ts = [...newSaldo, ...currentData.ts];
+            // 1. Gabungkan Transaksi (ID yang belum ada di lokal)
+            if (result.data.transactions) {
+                const localIds = new Set(currentData.tr.map(t => t.id));
+                const newItems = result.data.transactions.filter(t => !localIds.has(t.id));
+                
+                if (newItems.length > 0) {
+                    currentData.tr = [...newItems, ...currentData.tr];
+                    // Urutkan berdasarkan waktu terbaru
+                    currentData.tr.sort((a, b) => new Date(b.waktu || 0) - new Date(a.waktu || 0));
                     hasChanges = true;
                 }
             }
 
-            // 3. UPDATE SALDO DARI SERVER (HANYA JIKA ADA PERUBAHAN)
-            // TAPI JANGAN OVERWRITE SALDO LOKAL KALAU HANYA SYNC BIASA
-            if (result.data.kasirInfo && force) {
-                // Hanya saat manual sync (force=true) kita update saldo dari server
-                currentData.bank = result.data.kasirInfo.bank;
-                currentData.cash = result.data.kasirInfo.cash;
-                currentData.tarik = result.data.kasirInfo.tarik;
-                currentData.aks = result.data.kasirInfo.aks;
-                currentData.admin = result.data.kasirInfo.admin;
-                hasChanges = true;
-                showToast(`💰 Saldo diupdate dari server`, false);
+            // 2. Gabungkan Riwayat Saldo
+            if (result.data.saldoHistory) {
+                const localSIds = new Set(currentData.ts.map(s => s.id));
+                const newSItems = result.data.saldoHistory.filter(s => !localSIds.has(s.id));
+                if (newSItems.length > 0) {
+                    currentData.ts = [...newSItems, ...currentData.ts];
+                    hasChanges = true;
+                }
             }
 
-            // 4. UPDATE ABSENSI
-            if (result.data.attendance) {
-                currentData.attendance = { ...currentData.attendance, ...result.data.attendance };
+            // 3. Update Saldo (Selalu ikuti server sebagai sumber kebenaran)
+            if (result.data.kasirInfo) {
+                const info = result.data.kasirInfo;
+                if (currentData.bank !== info.bank || currentData.cash !== info.cash) {
+                    currentData.bank = info.bank;
+                    currentData.cash = info.cash;
+                    currentData.tarik = info.tarik;
+                    currentData.aks = info.aks;
+                    currentData.admin = info.admin;
+                    hasChanges = true;
+                }
             }
 
             if (hasChanges) {
@@ -149,7 +147,6 @@ async function syncFromServer(kasirName, force = false) {
                 updateUI();
                 refreshHistory();
                 if (document.getElementById('page-report').classList.contains('active')) showReport();
-                if (document.getElementById('page-graph').classList.contains('active') && userRole === 'owner') refreshGraph();
             }
 
             lastSyncTime = now;
@@ -161,121 +158,78 @@ async function syncFromServer(kasirName, force = false) {
         return false;
     } finally {
         isSyncing = false;
+        updateSyncStatus();
     }
 }
 
-// ========== MANUAL SYNC ==========
-async function manualSync() {
-    if (!currentKasir) {
-        showToast('❌ Tidak ada kasir dipilih', true);
-        return;
-    }
-    if (!navigator.onLine) {
-        showToast('⚠️ Tidak ada koneksi internet', true);
-        return;
-    }
-
-    showToast('🔄 Menyinkronkan data...', false);
-
-    // 1. Kirim semua data pending ke server
-    if (syncQueue.length > 0) {
-        await processSyncQueue();
-    }
-
-    // 2. Ambil data terbaru dari server (force = true, update saldo)
-    const success = await syncFromServer(currentKasir, true);
-
-    if (success) {
-        showToast('✅ Sinkronisasi selesai');
-    } else {
-        showToast('⚠️ Gagal sinkronisasi, coba lagi', true);
-    }
-    updateSyncStatus();
+function startBackgroundSync() {
+    if (bgSyncInterval) clearInterval(bgSyncInterval);
+    // Jalankan setiap 15 detik untuk simulasi real-time
+    bgSyncInterval = setInterval(() => {
+        if (currentKasir && navigator.onLine && !document.hidden) {
+            const isTyping = document.activeElement.tagName === 'INPUT';
+            if (!isTyping) syncFromServer(currentKasir, true);
+        }
+    }, 15000); 
 }
 
-// ========== UPDATE STATUS UI ==========
+function stopBackgroundSync() {
+    if (bgSyncInterval) clearInterval(bgSyncInterval);
+    bgSyncInterval = null;
+}
+
+// Jalankan sync saat aplikasi dibuka kembali (setelah layar mati/pindah tab)
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && currentKasir) {
+        syncFromServer(currentKasir, true);
+    }
+});
+
 function updateSyncStatus() {
     const syncText = document.getElementById('sync-text');
     if (!syncText) return;
-
     if (!navigator.onLine) {
         syncText.innerHTML = '📡 OFFLINE';
         syncText.parentElement.style.background = '#fee2e2';
-    } else if (syncQueue.length > 0) {
-        syncText.innerHTML = `⏳ SYNC (${syncQueue.length})`;
+    } else if (syncQueue.length > 0 || isSyncing) {
+        syncText.innerHTML = '🔄 SYNCING...';
         syncText.parentElement.style.background = '#fef3c7';
-    } else if (isSyncing) {
-        syncText.innerHTML = '🔄 SYNC...';
-        syncText.parentElement.style.background = '#e0e7ff';
     } else {
         syncText.innerHTML = '☁️ SYNCED';
         syncText.parentElement.style.background = '#eef2ff';
     }
 }
 
-// ========== BACKGROUND SYNC (AMAN, TIDAK MENGUBAH SALDO) ==========
-function startBackgroundSync() {
-    if (bgSyncInterval) clearInterval(bgSyncInterval);
-    bgSyncInterval = setInterval(() => {
-        if (currentKasir && navigator.onLine && !document.hidden) {
-            const activeEl = document.activeElement;
-            const isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
-            if (!isTyping && !isSyncing) {
-                // Background sync TIDAK force, jadi tidak mengubah saldo
-                syncFromServer(currentKasir, false);
-            }
-        }
-    }, 60000); // 1 menit
-}
-
-function stopBackgroundSync() {
-    if (bgSyncInterval) {
-        clearInterval(bgSyncInterval);
-        bgSyncInterval = null;
-    }
+async function manualSync() {
+    if (!navigator.onLine) return showToast('⚠️ Offline', true);
+    showToast('🔄 Sinkronisasi...', false);
+    await processSyncQueue();
+    const success = await syncFromServer(currentKasir, true);
+    if (success) showToast('✅ Data Terbaru');
 }
 
 function loadPendingSync() {
     const pending = localStorage.getItem('alfaza_pending_sync');
     if (pending) {
         try {
-            const oldQueue = JSON.parse(pending);
-            if (Array.isArray(oldQueue) && oldQueue.length > 0) {
-                syncQueue = [...oldQueue, ...syncQueue];
-                localStorage.removeItem('alfaza_pending_sync');
-                setTimeout(processSyncQueue, 5000);
-            }
+            syncQueue = JSON.parse(pending);
+            localStorage.removeItem('alfaza_pending_sync');
+            processSyncQueue();
         } catch (e) { }
     }
 }
 
-// ========== DETECT ONLINE/OFFLINE ==========
-window.addEventListener('online', () => {
-    showToast('📶 Online, menyinkronkan...', false);
-    updateSyncStatus();
-    processSyncQueue();
-    if (currentKasir) syncFromServer(currentKasir, false);
-});
-
-window.addEventListener('offline', () => {
-    showToast('⚠️ Offline mode', true);
-    updateSyncStatus();
-});
-
 window.addEventListener('beforeunload', () => {
-    if (syncQueue.length > 0) {
-        localStorage.setItem('alfaza_pending_sync', JSON.stringify(syncQueue));
-    }
+    if (syncQueue.length > 0) localStorage.setItem('alfaza_pending_sync', JSON.stringify(syncQueue));
 });
 
-// ========== FUNGSI ABSENSI ==========
+// FUNGSI ABSENSI
 function recordAttendance(kasirName) {
     let today = getToday();
     if (!db[kasirName].attendance) db[kasirName].attendance = {};
     if (!db[kasirName].attendance[today]) {
         db[kasirName].attendance[today] = getCurrentTime();
         localStorage.setItem('alfaza_db', JSON.stringify(db));
-        return db[kasirName].attendance[today];
     }
     return db[kasirName].attendance[today];
 }
@@ -290,9 +244,6 @@ function loadAttendanceHistory() {
         }
     });
     list.sort((a, b) => b.date.localeCompare(a.date));
-    let html = '';
-    list.forEach(item => {
-        html += `<tr><td>${item.date}</td><td>${item.kasir}</td><td>${item.time}</td></tr>`;
-    });
+    let html = list.map(item => `<tr><td>${item.date}</td><td>${item.kasir}</td><td>${item.time}</td></tr>`).join('');
     document.getElementById('attendanceList').innerHTML = html || '<tr><td colspan="3" class="empty">Belum ada data</td></tr>';
 }
